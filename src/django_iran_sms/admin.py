@@ -167,6 +167,16 @@ class SmsProviderConfigAdmin(admin.ModelAdmin):
         }
         return TemplateResponse(request, "admin/django_iran_sms/test_send.html", context)
 
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        # Dynamic cfg_* fields are injected in SmsProviderConfigAdminForm.__init__,
+        # not as model fields or declared_fields, so modelform_factory must only
+        # validate the concrete Meta.fields.
+        if kwargs.get("fields") is not None:
+            kwargs["fields"] = [f for f in kwargs["fields"] if not f.startswith("cfg_")]
+        else:
+            kwargs["fields"] = SmsProviderConfigAdminForm.Meta.fields
+        return super().get_form(request, obj, change=change, **kwargs)
+
     def get_fieldsets(self, request, obj=None):
         form_instance = self.form(instance=obj)
         dynamic_fields = tuple(form_instance.dynamic_field_names)

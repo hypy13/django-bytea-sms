@@ -152,3 +152,33 @@ class SmsAdminTests(TestCase):
         req.session = {}
         setattr(req, "_messages", FallbackStorage(req))
         self.assertGreaterEqual(len(provider_admin.get_fieldsets(req, cfg)), 3)
+
+    def test_admin_change_view_renders_and_saves_dynamic_fields(self):
+        cfg = SmsProviderConfig.objects.get(slug="bytea-sms")
+        self.client.force_login(self.staff)
+        url = reverse("admin:django_iran_sms_smsproviderconfig_change", args=[cfg.pk])
+
+        get_resp = self.client.get(url)
+        self.assertEqual(get_resp.status_code, 200)
+        self.assertContains(get_resp, "cfg_api_key")
+
+        post_resp = self.client.post(
+            url,
+            data={
+                "provider": cfg.provider,
+                "slug": cfg.slug,
+                "title": cfg.title,
+                "is_active": "on",
+                "is_default": "on",
+                "sort_order": str(cfg.sort_order),
+                "cfg_api_key": "admin-view-secret-key",
+                "cfg_base_url": "https://club.bytea.ir",
+                "cfg_send_endpoint": "/api/v1/sms/send",
+                "cfg_auth_header": "X-API-Key",
+                "cfg_dry_run": "on",
+            },
+        )
+        self.assertEqual(post_resp.status_code, 302)
+        cfg.refresh_from_db()
+        self.assertTrue(cfg.is_active)
+        self.assertEqual(cfg.get_config().get("api_key"), "admin-view-secret-key")
