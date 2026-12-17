@@ -59,6 +59,29 @@ def send_test_sms_action(modeladmin, request, queryset) -> HttpResponseRedirect 
     return HttpResponseRedirect(url)
 
 
+@admin.action(description="استعلام وضعیت اتصال دستگاه‌های سرویس انتخاب‌شده")
+def check_device_status_action(modeladmin, request, queryset) -> None:
+    for cfg in queryset:
+        try:
+            res = SmsService.check_device_status(provider_config=cfg)
+        except IranSmsError as exc:
+            modeladmin.message_user(
+                request,
+                f"خطا در استعلام وضعیت دستگاه برای «{cfg.title}»: {exc}",
+                level=messages.ERROR,
+            )
+            continue
+
+        status_label = "آنلاین" if res.online else "آفلاین"
+        multi_label = "پشتیبانی از چند دستگاه" if res.supports_multiple_devices else "تک‌دستگاه"
+        level = messages.SUCCESS if res.online else messages.WARNING
+        modeladmin.message_user(
+            request,
+            f"وضعیت «{cfg.title}»: {status_label} — دستگاه‌های متصل: {res.connected_devices} ({multi_label})",
+            level=level,
+        )
+
+
 @admin.register(SmsProviderConfig)
 class SmsProviderConfigAdmin(admin.ModelAdmin):
     form = SmsProviderConfigAdminForm
@@ -79,7 +102,7 @@ class SmsProviderConfigAdmin(admin.ModelAdmin):
     search_fields = ("title", "slug", "provider")
     ordering = ("sort_order", "title")
     readonly_fields = ("masked_credentials_preview", "created_at", "updated_at")
-    actions = (activate_providers, deactivate_providers, send_test_sms_action)
+    actions = (activate_providers, deactivate_providers, send_test_sms_action, check_device_status_action)
 
     def get_urls(self):
         custom_urls = [

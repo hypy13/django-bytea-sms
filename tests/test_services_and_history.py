@@ -204,3 +204,59 @@ class SmsServiceAndHistoryTests(TestCase):
         self.assertEqual(msg.attempts_count, 1)
         self.assertEqual(msg.status, SmsMessage.Status.QUEUED)
         self.assertTrue(msg.events.filter(event_type=SmsMessageEvent.EventType.RETRIED).exists())
+
+    def test_send_otp_masks_code_and_dispatches_via_provider(self):
+        captured = {}
+
+        def fake_send_pattern(self, *, config, context):
+            captured["tokens"] = dict(context.tokens)
+            return SmsSendResult(
+                accepted=True,
+                provider_message_id="33333333-3333-4333-8333-333333333333",
+                status="queued",
+                response_code="PENDING",
+            )
+
+        with patch("django_iran_sms.providers.bytea_sms.ByteaSmsProvider.send_pattern", new=fake_send_pattern):
+            msg = SmsService.send_otp("09123456789", "۴۵۶۷۸۹")
+
+        self.assertEqual(captured["tokens"], {"code": "456789"})
+        self.assertTrue(msg.is_sensitive)
+        self.assertNotIn("456789", str(msg.template_tokens))
+
+    def test_service_device_status_and_purchase_summary_sync(self):
+        from datetime import datetime, timezone
+        from django_iran_sms.providers.base import (
+            PurchaseSummarySnapshotResult,
+            SmsDeviceStatusResult,
+        )
+
+        with patch(
+            "django_iran_sms.providers.bytea_sms.ByteaSmsProvider.check_device_status",
+            return_value=SmsDeviceStatusResult(online=True, connected_devices=1, project_id="proj-1"),
+        ):
+            device_res = SmsService.check_device_status(provider_slug="bytea-sms")
+        self.assertTrue(device_res.online)
+        self.assertEqual(device_res.connected_devices, 1)
+
+        ts = datetime(2026, 12, 17, 12, 0, 0, tzinfo=timezone.utc)
+        with patch(
+            "django_iran_sms.providers.bytea_sms.ByteaSmsProvider.sync_customer_purchase_summaries",
+            return_value=PurchaseSummarySnapshotResult(
+                source_id="store-1",
+                source_updated_at=ts.isoformat(),
+                total_customers=1,
+                batches_sent=1,
+                accepted=1,
+                skipped=0,
+                completed=True,
+            ),
+        ):
+            sync_res = SmsService.sync_customer_purchase_summaries(
+                source_id="store-1",
+                source_updated_at=ts,
+                customers=[{"phone": "09123456789", "completedCount": 0, "totals": {}}],
+                provider_slug="bytea-sms",
+            )
+        self.assertTrue(sync_res.completed)
+        self.assertEqual(sync_res.accepted, 1)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from django.contrib.contenttypes.models import ContentType
@@ -19,8 +21,14 @@ from .exceptions import (
     SmsValidationError,
 )
 from .models import SmsMessage, SmsMessageEvent, SmsProviderConfig
-from .providers.base import SmsDispatchContext
-from .providers.validators import validate_iran_mobile
+from .providers.base import (
+    CustomerPurchaseSummary,
+    PurchaseSummaryImportResult,
+    PurchaseSummarySnapshotResult,
+    SmsDeviceStatusResult,
+    SmsDispatchContext,
+)
+from .providers.validators import validate_iran_mobile, validate_otp_code
 from .signals import sms_delivered, sms_failed, sms_queued, sms_sent
 
 
@@ -149,6 +157,45 @@ class SmsService:
             body="",
             pattern_code=pattern,
             tokens=dict(tokens or {}),
+            provider_slug=provider_slug,
+            provider_config=provider_config,
+            sender_line=sender_line,
+            related_object=related_object,
+            external_reference=external_reference,
+            owner=owner,
+            metadata=metadata,
+            is_sensitive=is_sensitive,
+            async_dispatch=async_dispatch,
+            actor=actor,
+        )
+
+    @classmethod
+    def send_otp(
+        cls,
+        recipient: str,
+        otp_code: str,
+        *,
+        pattern_code: str = "otp",
+        provider_slug: str | None = None,
+        provider_config: SmsProviderConfig | None = None,
+        sender_line: str = "",
+        related_object: Any = None,
+        external_reference: str = "",
+        owner: Any = None,
+        metadata: dict[str, Any] | None = None,
+        is_sensitive: bool = True,
+        async_dispatch: bool = False,
+        actor: Any = None,
+    ) -> SmsMessage:
+        """Validate and dispatch a transactional 4-to-6-digit OTP code."""
+        try:
+            normalized_code = validate_otp_code(otp_code)
+        except ValueError as exc:
+            raise SmsValidationError(str(exc)) from exc
+        return cls.send_pattern(
+            recipient=recipient,
+            pattern_code=pattern_code or "otp",
+            tokens={"code": normalized_code},
             provider_slug=provider_slug,
             provider_config=provider_config,
             sender_line=sender_line,
@@ -472,3 +519,97 @@ class SmsService:
             if status_result.delivered:
                 sms_delivered.send(sender=cls, sms_message=locked, status_result=status_result)
             return locked
+
+    @classmethod
+    def check_device_status(
+        cls,
+        *,
+        provider_slug: str | None = None,
+        provider_config: SmsProviderConfig | None = None,
+    ) -> SmsDeviceStatusResult:
+        """Query connected device availability from a supported provider."""
+        cfg = provider_config or cls.resolve_provider(provider_slug)
+        if not cfg.is_usable():
+            raise SmsConfigurationError(f"سرویس‌دهنده پیامک «{cfg.title}» فعال یا پیکربندی نشده است.")
+        provider = cfg.get_provider()
+        if provider is None or not provider.supports_device_status:
+            raise SmsConfigurationError(f"سرویس‌دهنده «{cfg.title}» از استعلام وضعیت دستگاه پشتیبانی نمی‌کند.")
+        return provider.check_device_status(config=cfg.get_config())
+
+    @classmethod
+    def import_customer_purchase_summaries(
+        cls,
+        *,
+        source_id: str,
+        source_updated_at: datetime | str,
+        customers: Sequence[CustomerPurchaseSummary | dict[str, Any]],
+        provider_slug: str | None = None,
+        provider_config: SmsProviderConfig | None = None,
+    ) -> PurchaseSummaryImportResult:
+        """Import a single batch (1..100) of customer purchase summaries."""
+        cfg = provider_config or cls.resolve_provider(provider_slug)
+        if not cfg.is_usable():
+            raise SmsConfigurationError(f"سرویس‌دهنده پیامک «{cfg.title}» فعال یا پیکربندی نشده است.")
+        provider = cfg.get_provider()
+        if provider is None or not provider.supports_customer_purchase_summaries:
+            raise SmsConfigurationError(
+                f"سرویس‌دهنده «{cfg.title}» از همگام‌سازی خلاصه خرید مشتریان پشتیبانی نمی‌کند."
+            )
+        return provider.import_customer_purchase_summaries(
+            config=cfg.get_config(),
+            source_id=source_id,
+            source_updated_at=source_updated_at,
+            customers=customers,
+        )
+
+    @classmethod
+    def complete_customer_purchase_summaries(
+        cls,
+        *,
+        source_id: str,
+        source_updated_at: datetime | str,
+        provider_slug: str | None = None,
+        provider_config: SmsProviderConfig | None = None,
+    ) -> dict[str, Any]:
+        """Finalize a full customer purchase summary snapshot."""
+        cfg = provider_config or cls.resolve_provider(provider_slug)
+        if not cfg.is_usable():
+            raise SmsConfigurationError(f"سرویس‌دهنده پیامک «{cfg.title}» فعال یا پیکربندی نشده است.")
+        provider = cfg.get_provider()
+        if provider is None or not provider.supports_customer_purchase_summaries:
+            raise SmsConfigurationError(
+                f"سرویس‌دهنده «{cfg.title}» از همگام‌سازی خلاصه خرید مشتریان پشتیبانی نمی‌کند."
+            )
+        return provider.complete_customer_purchase_summaries(
+            config=cfg.get_config(),
+            source_id=source_id,
+            source_updated_at=source_updated_at,
+        )
+
+    @classmethod
+    def sync_customer_purchase_summaries(
+        cls,
+        *,
+        source_id: str,
+        source_updated_at: datetime | str,
+        customers: Sequence[CustomerPurchaseSummary | dict[str, Any]],
+        batch_size: int = 100,
+        provider_slug: str | None = None,
+        provider_config: SmsProviderConfig | None = None,
+    ) -> PurchaseSummarySnapshotResult:
+        """Batch-import all customers for a snapshot and complete it only if every batch succeeds."""
+        cfg = provider_config or cls.resolve_provider(provider_slug)
+        if not cfg.is_usable():
+            raise SmsConfigurationError(f"سرویس‌دهنده پیامک «{cfg.title}» فعال یا پیکربندی نشده است.")
+        provider = cfg.get_provider()
+        if provider is None or not provider.supports_customer_purchase_summaries:
+            raise SmsConfigurationError(
+                f"سرویس‌دهنده «{cfg.title}» از همگام‌سازی خلاصه خرید مشتریان پشتیبانی نمی‌کند."
+            )
+        return provider.sync_customer_purchase_summaries(
+            config=cfg.get_config(),
+            source_id=source_id,
+            source_updated_at=source_updated_at,
+            customers=customers,
+            batch_size=batch_size,
+        )

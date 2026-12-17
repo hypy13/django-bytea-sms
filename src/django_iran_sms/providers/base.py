@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -74,6 +75,53 @@ class SmsStatusResult:
     raw_response: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class SmsDeviceStatusResult:
+    """Normalized connected device availability status from an SMS gateway."""
+
+    online: bool
+    connected_devices: int = 0
+    supports_multiple_devices: bool = False
+    project_id: str = ""
+    raw_response: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CustomerPurchaseSummary:
+    """Aggregated per-customer purchase summary for gateway customer categorization."""
+
+    phone: str
+    completed_count: int
+    totals: dict[str, Any] = field(default_factory=dict)
+    first_name: str = ""
+    last_name: str = ""
+    first_completed_at: datetime | str | None = None
+    last_completed_at: datetime | str | None = None
+
+
+@dataclass(frozen=True)
+class PurchaseSummaryImportResult:
+    """Result of importing a batch of customer purchase summaries."""
+
+    accepted: int = 0
+    skipped: int = 0
+    raw_response: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PurchaseSummarySnapshotResult:
+    """Aggregated result of importing and completing a full customer purchase snapshot."""
+
+    source_id: str
+    source_updated_at: str
+    total_customers: int
+    batches_sent: int
+    accepted: int
+    skipped: int
+    completed: bool
+    raw_responses: list[dict[str, Any]] = field(default_factory=list)
+
+
 def default_http_request(
     method: str,
     url: str,
@@ -83,6 +131,7 @@ def default_http_request(
     query_params: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: int = 15,
+    retry_on_timeout: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     """Perform an HTTP JSON/form request using Python stdlib urllib."""
     parsed = urlsplit(url)
@@ -119,6 +168,13 @@ def default_http_request(
     except HTTPError as exc:
         raw_body = exc.read()
         data = _decode_json_dict(raw_body)
+        if exc.code == 504 and not retry_on_timeout:
+            raise SmsProviderAPIError(
+                "مهلت پاسخ دروازه پیامک (504) به پایان رسید؛ برای جلوگیری از ارسال تکراری، درخواست تکرار نشد.",
+                status_code=exc.code,
+                response_data=data,
+                retryable=False,
+            ) from exc
         if exc.code == 429 or exc.code >= 500:
             raise SmsRetryableError(
                 f"سرویس پیامک با خطای موقت {exc.code} پاسخ داد.",
@@ -131,6 +187,16 @@ def default_http_request(
             response_data=data,
         ) from exc
     except (URLError, TimeoutError, OSError) as exc:
+        is_timeout = (
+            isinstance(exc, TimeoutError)
+            or isinstance(getattr(exc, "reason", None), TimeoutError)
+            or "timed out" in str(exc).lower()
+        )
+        if is_timeout and not retry_on_timeout:
+            raise SmsProviderAPIError(
+                "مهلت پاسخ سرویس‌دهنده پیامک به پایان رسید؛ برای جلوگیری از ارسال تکراری، درخواست تکرار نشد.",
+                retryable=False,
+            ) from exc
         raise SmsRetryableError("ارتباط با سرور سرویس‌دهنده پیامک برقرار نشد.") from exc
 
     data = _decode_json_dict(raw_body)
@@ -164,6 +230,8 @@ class BaseSmsProvider(ABC):
     supports_plain: bool = True
     supports_pattern: bool = False
     supports_status_check: bool = False
+    supports_device_status: bool = False
+    supports_customer_purchase_summaries: bool = False
     default_active: bool = False
     default_sort_order: int = 10
     config_schema: tuple[ProviderField, ...] = ()
@@ -306,3 +374,46 @@ class BaseSmsProvider(ABC):
     def check_status(self, *, config: dict[str, Any], provider_message_id: str) -> SmsStatusResult:
         """Query delivery status for an already-sent provider message ID."""
         raise NotImplementedError(f"Provider {self.code!r} does not support delivery status checks.")
+
+    def check_device_status(self, *, config: dict[str, Any]) -> SmsDeviceStatusResult:
+        """Query connected device online availability for the provider account."""
+        raise NotImplementedError(f"Provider {self.code!r} does not support device status checks.")
+
+    def import_customer_purchase_summaries(
+        self,
+        *,
+        config: dict[str, Any],
+        source_id: str,
+        source_updated_at: datetime | str,
+        customers: Sequence[CustomerPurchaseSummary | dict[str, Any]],
+    ) -> PurchaseSummaryImportResult:
+        """Import a batch of aggregated customer purchase summaries."""
+        raise NotImplementedError(
+            f"Provider {self.code!r} does not support customer purchase summary imports."
+        )
+
+    def complete_customer_purchase_summaries(
+        self,
+        *,
+        config: dict[str, Any],
+        source_id: str,
+        source_updated_at: datetime | str,
+    ) -> dict[str, Any]:
+        """Finalize a full customer purchase summary snapshot."""
+        raise NotImplementedError(
+            f"Provider {self.code!r} does not support customer purchase summary completion."
+        )
+
+    def sync_customer_purchase_summaries(
+        self,
+        *,
+        config: dict[str, Any],
+        source_id: str,
+        source_updated_at: datetime | str,
+        customers: Sequence[CustomerPurchaseSummary | dict[str, Any]],
+        batch_size: int = 100,
+    ) -> PurchaseSummarySnapshotResult:
+        """Batch-import and complete a full customer purchase summary snapshot."""
+        raise NotImplementedError(
+            f"Provider {self.code!r} does not support customer purchase summary sync."
+        )
